@@ -251,6 +251,25 @@ To use multi-downloader-nx, you will need to authenticate with the streaming ser
 
 You will see an error message if things dont work out. You can look at the terminal window for more details as to why it failed.
 
+#### Crunchyroll login (etp_rt cookie)
+
+Crunchyroll discontinued email/password login via the API (`unsupported_grant_type`), so `--auth` with your Crunchyroll email and password no longer works. Log in with the `etp_rt` cookie from your browser instead:
+
+1. Log in to [crunchyroll.com](https://www.crunchyroll.com) in your browser.
+2. Open the developer tools (`F12`) and go to the cookie storage:
+   - Chrome/Edge: `Application` tab → `Storage` → `Cookies` → `https://www.crunchyroll.com`
+   - Firefox: `Storage` tab → `Cookies` → `https://www.crunchyroll.com`
+3. Copy the value of the `etp_rt` cookie (it looks like a UUID, e.g. `12345678-1234-1234-1234-123456789abc`).
+4. Use it to log in:
+   - CLI: `aniDL --service crunchy --token <etp_rt value>`
+   - GUI: open the authenticate window and paste the `etp_rt` value as the **username** (leave the password empty).
+
+Notes:
+
+- Treat the `etp_rt` value like a password: it grants access to your account.
+- Logging out of the browser invalidates the cookie; if login stops working, log in again and copy a fresh `etp_rt` value.
+- With this login type, downloads use the web playback streams; the Android-only CBR bypass (192 kb/s audio) is not available.
+
 ### Output Directory
 
 Setting an output directory is not required, as it will download to the `videos` folder in the same directory you opened `aniDL.exe` by default. However, if you want to change it, follow these steps:
