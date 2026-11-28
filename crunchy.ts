@@ -61,6 +61,12 @@ export default class Crunchy implements ServiceClass {
 		cms_beta?: Record<string, string>;
 		cms_web?: Record<string, string>;
 	} = {};
+	// renova o token um pouco antes de expirar, para não levar 401 no meio do download
+	private static readonly REFRESH_MARGIN_MS = 120000;
+	// serializa refreshes concorrentes (a GUI chama de vários handlers; refresh_token rotativo invalida chamadas paralelas)
+	private refreshQueue: Promise<void> = Promise.resolve();
+	// sessões de playback abertas no episódio atual, para fechar se o download abortar antes do fluxo normal
+	private openStreams: { guid: string; token: string; headers: Record<string, string> }[] = [];
 
 	constructor(private debug = false) {
 		this.cfg = yamlCfg.loadCfg();
@@ -136,10 +142,6 @@ export default class Crunchy implements ServiceClass {
 			await this.logShowListRaw();
 		} else if (argv.s && argv.s.match(/^[0-9A-Z]{9,}$/)) {
 			await this.refreshToken();
-			if (argv.dubLang.length > 1) {
-				console.info('One show can only be downloaded with one dub. Use --srz instead.');
-			}
-			argv.dubLang = [argv.dubLang[0]];
 			const selected = await this.getSeasonById(argv.s, argv.numbers, argv.e, argv.but, argv.all);
 			if (selected.isOk) {
 				for (const select of selected.value) {
@@ -396,7 +398,20 @@ export default class Crunchy implements ServiceClass {
 		const authReq = await this.req.getData(api.auth, authReqOpts);
 		if (!authReq.ok || !authReq.res) {
 			console.error('Authentication failed!');
-			if (authReq.res?.status === 400) {
+			const errBody = authReq.bodyText ?? '';
+			if (/unsupported_grant_type/.test(errBody)) {
+				console.warn(
+					'Crunchyroll discontinued email/password login via the API. Log in with --token and the etp_rt cookie from your browser instead (GUI: paste it as the username). See docs/GET-STARTED.md, "Crunchyroll login (etp_rt cookie)".'
+				);
+			} else if (/client_inactive|invalid_client/.test(errBody)) {
+				console.warn(
+					'Crunchyroll deactivated the app client credentials. Update to the latest release, or log in with --token and the etp_rt cookie from your browser (GUI: paste it as the username).'
+				);
+			} else if (/invalid_grant|invalid_credentials/.test(errBody)) {
+				console.warn(
+					'Crunchyroll rejected the email/password. Double-check the credentials (resetting the password on the website can help), or log in with --token and the etp_rt cookie from your browser instead (GUI: paste it as the username).'
+				);
+			} else if (authReq.res?.status === 400) {
 				console.warn(
 					'Crunchyroll may no longer accept username/password login. Log in with --token and the etp_rt cookie from your browser instead (GUI: paste it as the username).'
 				);
@@ -418,7 +433,7 @@ export default class Crunchy implements ServiceClass {
 
 		this.token = await authReq.res.json();
 		this.token.device_id = uuid;
-		this.token.expires = new Date(Date.now() + this.token.expires_in * 1000);
+		this.token.expires = new Date(this.tokenExpiresAt(this.token));
 		yamlCfg.saveCRToken(this.token);
 		await this.getProfile();
 		console.info('Your Country: %s', this.token.country);
@@ -448,6 +463,11 @@ export default class Crunchy implements ServiceClass {
 		const authReq = await this.req.getData(api.auth, authReqOpts);
 		if (!authReq.ok || !authReq.res) {
 			console.error('Anonymous Authentication failed!');
+			if (/client_inactive|invalid_client/.test(authReq.bodyText ?? '')) {
+				console.warn(
+					'Crunchyroll deactivated the app client credentials. Update to the latest release, or log in with --token and the etp_rt cookie from your browser (GUI: paste it as the username).'
+				);
+			}
 			return;
 		}
 		// To prevent any Cloudflare errors in the future
@@ -464,7 +484,7 @@ export default class Crunchy implements ServiceClass {
 
 		this.token = await authReq.res.json();
 		this.token.device_id = uuid;
-		this.token.expires = new Date(Date.now() + this.token.expires_in * 1000);
+		this.token.expires = new Date(this.tokenExpiresAt(this.token));
 		yamlCfg.saveCRToken(this.token);
 	}
 
@@ -498,6 +518,17 @@ export default class Crunchy implements ServiceClass {
 		});
 	}
 
+	// expiração vinda do 'exp' do JWT (fonte de verdade do servidor), com fallback para expires_in
+	private tokenExpiresAt(token: Record<string, any>): number {
+		try {
+			const payload = JSON.parse(Buffer.from(token.access_token.split('.')[1], 'base64url').toString());
+			if (typeof payload.exp === 'number') return payload.exp * 1000;
+		} catch {
+			// token opaco ou malformado: usa expires_in
+		}
+		return Date.now() + (token.expires_in ?? 3600) * 1000;
+	}
+
 	private async requestWebToken(refreshToken: string, deviceId: string, errorMessage: string): Promise<Record<string, any> | undefined> {
 		const authData = new URLSearchParams({
 			device_id: deviceId,
@@ -513,7 +544,7 @@ export default class Crunchy implements ServiceClass {
 		const authReq = await this.req.getData(api.auth, authReqOpts);
 		if (!authReq.ok || !authReq.res) {
 			console.error(errorMessage);
-			if (authReq.res?.status === 400) {
+			if (authReq.res?.status === 400 || /invalid_grant/.test(authReq.bodyText ?? '')) {
 				console.warn('Token is likely wrong (Or invalid for given API), please login again!');
 			}
 			return;
@@ -527,7 +558,7 @@ export default class Crunchy implements ServiceClass {
 
 		token.auth_type = 'web';
 		token.device_id = deviceId;
-		token.expires = new Date(Date.now() + token.expires_in * 1000);
+		token.expires = new Date(this.tokenExpiresAt(token));
 		return token;
 	}
 
@@ -544,16 +575,20 @@ export default class Crunchy implements ServiceClass {
 		return true;
 	}
 
-	public async refreshToken(ifNeeded = false, silent = false) {
+	public refreshToken(ifNeeded = false, silent = false): Promise<void> {
+		// serializa refreshes concorrentes: o refresh_token é rotativo e chamadas paralelas invalidam umas às outras
+		const task = this.refreshQueue.then(() => this.doRefreshToken(ifNeeded, silent));
+		this.refreshQueue = task.catch(() => undefined);
+		return task;
+	}
+
+	private async doRefreshToken(ifNeeded = false, silent = false) {
 		if ((!this.token.access_token && !this.token.refresh_token) || (this.token.access_token && !this.token.refresh_token)) {
 			await this.doAnonymousAuth();
 		} else {
-			/*if (ifNeeded)
-        return;*/
-			if (!(Date.now() > new Date(this.token.expires).getTime()) && ifNeeded) {
+			// renova antes de expirar (com margem), para não levar 401 entre a verificação e a requisição
+			if (ifNeeded && Date.now() + Crunchy.REFRESH_MARGIN_MS < new Date(this.token.expires).getTime()) {
 				return;
-			} else {
-				//console.info('[WARN] The token has expired compleatly. I will try to refresh the token anyway, but you might have to reauth.');
 			}
 
 			if (this.token.auth_type === 'web') {
@@ -588,8 +623,8 @@ export default class Crunchy implements ServiceClass {
 				const authReq = await this.req.getData(api.auth, authReqOpts);
 				if (!authReq.ok || !authReq.res) {
 					console.error('Token Refresh Failed!');
-					if (authReq.res?.status == 400) {
-						console.warn('Token is likely wrong, please login again!');
+					if (authReq.res?.status == 400 || /invalid_grant/.test(authReq.bodyText ?? '')) {
+						console.warn('The saved refresh token is no longer valid (e.g. after a password change). Please login again with --auth or --token.');
 					}
 					return;
 				}
@@ -607,7 +642,7 @@ export default class Crunchy implements ServiceClass {
 
 				this.token = await authReq.res.json();
 				this.token.device_id = uuid;
-				this.token.expires = new Date(Date.now() + this.token.expires_in * 1000);
+				this.token.expires = new Date(this.tokenExpiresAt(this.token));
 				yamlCfg.saveCRToken(this.token);
 			}
 		}
@@ -643,7 +678,7 @@ export default class Crunchy implements ServiceClass {
 			return;
 		}
 		this.cmsToken = await cmsTokenReq.res.json();
-		console.info('Your Country: %s\n', this.cmsToken.cms?.bucket.split('/')[1]);
+		console.info('Your Country: %s\n', this.cmsToken.cms?.bucket?.split('/')[1] ?? 'unknown');
 	}
 
 	public async getCmsData() {
@@ -1195,17 +1230,37 @@ export default class Crunchy implements ServiceClass {
 			const selEpId = isSpecial ? 'S' + epNumList.sp.toString().padStart(epNumLen, '0') : '' + parseInt(epNum, 10).toString().padStart(epNumLen, '0');
 			// set data
 			const images = (item.images?.thumbnail ?? [[{ source: '/notFound.png' }]])[0];
-			const epMeta: CrunchyEpMeta = {
-				data: [
-					{
-						mediaId: item.id,
-						versions: null,
-						lang: langsData.languages.find((a) => a.code == yargs.appArgv(this.cfg.cli).dubLang[0]),
-						isSubbed: item.is_subbed,
-						isDubbed: item.is_dubbed,
-						durationMs: item.duration_ms ?? 0
+			// multi-dub no modo -s: uma entrada por idioma pedido que exista nas versões do episódio
+			const dubLangArgv = yargs.appArgv(this.cfg.cli).dubLang;
+			const dubEntries: CrunchyEpMeta['data'] = [];
+			if (item.versions && item.versions.length > 0) {
+				for (const dubCode of dubLangArgv) {
+					const langItem = langsData.languages.find((a) => a.code == dubCode);
+					if (langItem && item.versions.some((a) => a.audio_locale == langItem.cr_locale)) {
+						dubEntries.push({
+							mediaId: item.id,
+							versions: item.versions,
+							lang: langItem,
+							isSubbed: item.is_subbed,
+							isDubbed: item.is_dubbed,
+							durationMs: item.duration_ms ?? 0
+						});
 					}
-				],
+				}
+			}
+			// sem versões (ou nenhum idioma pedido disponível): comportamento antigo, faixa única
+			if (dubEntries.length === 0) {
+				dubEntries.push({
+					mediaId: item.id,
+					versions: item.versions ?? null,
+					lang: langsData.languages.find((a) => a.code == dubLangArgv[0]),
+					isSubbed: item.is_subbed,
+					isDubbed: item.is_dubbed,
+					durationMs: item.duration_ms ?? 0
+				});
+			}
+			const epMeta: CrunchyEpMeta = {
+				data: dubEntries,
 				seriesTitle: item.series_title,
 				seasonTitle: item.season_title,
 				episodeNumber: item.episode,
@@ -1218,19 +1273,18 @@ export default class Crunchy implements ServiceClass {
 			};
 			// Check for streams_link and update playback var if needed
 			if (item.__links__?.streams?.href) {
-				epMeta.data[0].playback = item.__links__.streams.href;
 				if (!item.playback) {
 					item.playback = item.__links__.streams.href;
 				}
 			}
 			if (item.streams_link) {
-				epMeta.data[0].playback = item.streams_link;
 				if (!item.playback) {
 					item.playback = item.streams_link;
 				}
 			}
-			if (item.versions) {
-				epMeta.data[0].versions = item.versions;
+			// todas as entradas compartilham o mesmo link de streams (a versão certa é resolvida pelo lang+versions)
+			for (const entry of epMeta.data) {
+				entry.playback = item.playback;
 			}
 			// find episode numbers
 			if (
@@ -1255,8 +1309,45 @@ export default class Crunchy implements ServiceClass {
 		return { isOk: true, value: selectedMedia };
 	}
 
+	// encerra as sessões de playback que o fluxo normal não fechou (episódio abortado por erro de rede etc.);
+	// sessões presas contam no limite da conta e viram "TOO_MANY_ACTIVE_STREAMS" nos episódios seguintes
+	private async closeOpenStreams() {
+		if (this.openStreams.length === 0) return;
+		const abertos = this.openStreams;
+		this.openStreams = [];
+		await this.refreshToken(true, true);
+		for (const s of abertos) {
+			try {
+				const fechada = await this.req.getData(`https://cr-play-service.prd.crunchyrollsvc.com/v1/token/${s.guid}/${s.token}`, {
+					method: 'DELETE',
+					headers: { ...s.headers, Authorization: `Bearer ${this.token.access_token}` },
+					retries: 1
+				});
+				if (fechada.ok) console.info('Closed playback session left open by the aborted download');
+			} catch {
+				// sessão já expirada ou rede indisponível: expira sozinha
+			}
+		}
+	}
+
+	// valida o arquivo descriptografado: o mp4decrypt pode terminar sem erro mesmo com entrada
+	// corrompida (ex.: download retomado com init duplicado), e um arquivo não descriptografado
+	// mantém as sample entries 'encv'/'enca' em vez de 'avc1'/'mp4a'
+	private isDecryptedFileValid(file: string, encryptedMarker: 'encv' | 'enca'): boolean {
+		try {
+			if (!fs.existsSync(file) || fs.statSync(file).size < 65536) return false;
+			const buffer = Buffer.alloc(1048576);
+			const fd = fs.openSync(file, 'r');
+			const lidos = fs.readSync(fd, buffer, 0, buffer.length, 0);
+			fs.closeSync(fd);
+			return !buffer.subarray(0, lidos).includes(encryptedMarker);
+		} catch {
+			return false;
+		}
+	}
+
 	public async downloadEpisode(data: CrunchyEpMeta, options: CrunchyDownloadOptions, isSeries?: boolean): Promise<boolean> {
-		const res = await this.downloadMediaList(data, options);
+		const res = await this.downloadMediaList(data, options).finally(() => this.closeOpenStreams());
 		if (res === undefined || res.error) {
 			return false;
 		} else {
@@ -1596,7 +1687,7 @@ export default class Crunchy implements ServiceClass {
 			const clientHeaders = this.token.auth_type === 'web' ? { ...api.crunchyDefHeader, 'User-Agent': api.crunchyWebUserAgent } : api.crunchyDefHeader;
 			let currentVersion;
 			let isPrimary = mMeta.isSubbed;
-			const AuthHeaders: FetchParams = {
+			const AuthHeaders: { headers: Record<string, string> } = {
 				headers: {
 					Authorization: `Bearer ${this.token.access_token}`,
 					...clientHeaders
@@ -1738,6 +1829,14 @@ export default class Crunchy implements ServiceClass {
 			let isDLAudioBypass: boolean = options.astream === 'android' || options.astream === 'androidtab' ? true : false;
 			let isDLBypassCapable: boolean = true;
 
+			// login web (--token/etp_rt) só é aceito nos endpoints de playback web;
+			// endpoints android rejeitam o token web com erro 40016 "Outdated Token"
+			if (this.token.auth_type === 'web' && (isDLVideoBypass || isDLAudioBypass)) {
+				console.warn('Web token login (--token) does not support the Android CBR bypass. Using web playback streams instead.');
+				isDLVideoBypass = false;
+				isDLAudioBypass = false;
+			}
+
 			if (isDLVideoBypass || isDLAudioBypass) {
 				const me = await this.req.getData(api.me, AuthHeaders);
 				if (me.ok && me.res) {
@@ -1800,6 +1899,7 @@ export default class Crunchy implements ServiceClass {
 				console.warn('Request Video Stream URLs FAILED!');
 			} else {
 				videoStream = (await videoPlaybackReq.res.json()) as CrunchyPlayStream;
+				this.openStreams.push({ guid: currentVersion ? currentVersion.guid : currentMediaId, token: videoStream.token, headers: clientHeaders });
 				const derivedPlaystreams = {} as CrunchyStreams;
 				for (const hardsub in videoStream.hardSubs) {
 					const stream = videoStream.hardSubs[hardsub];
@@ -1845,7 +1945,10 @@ export default class Crunchy implements ServiceClass {
 				};
 			}
 
-			if (!options.cstream && options.vstream !== options.astream && videoStream) {
+			// login web usa o mesmo cliente para vídeo e áudio, e o manifest já traz as duas faixas:
+			// não abre uma segunda sessão só para o áudio
+			const audioSeparado = this.token.auth_type === 'web' ? false : options.vstream !== options.astream;
+			if (!options.cstream && audioSeparado && videoStream) {
 				const audioPlaybackReq = await this.req.getData(
 					`https://cr-play-service.prd.crunchyrollsvc.com/v3/${currentVersion ? currentVersion.guid : currentMediaId}/${CrunchyAudioPlayStreams[options.astream]}/${isDLAudioBypass ? 'download' : 'play?queue=1'}`,
 					AuthHeaders
@@ -1854,6 +1957,9 @@ export default class Crunchy implements ServiceClass {
 					console.warn('Request Audio Stream URLs FAILED!');
 				} else {
 					audioStream = (await audioPlaybackReq.res.json()) as CrunchyPlayStream;
+					if (videoStream?.token !== audioStream.token) {
+						this.openStreams.push({ guid: currentVersion ? currentVersion.guid : currentMediaId, token: audioStream.token, headers: clientHeaders });
+					}
 					const derivedPlaystreams = {} as CrunchyStreams;
 					// Give Audiostream the Videostream hardsubs if undefined or empty array
 					if (!audioStream.hardSubs || Object.values(audioStream.hardSubs).length === 0) audioStream.hardSubs = videoStream.hardSubs;
@@ -2071,6 +2177,7 @@ export default class Crunchy implements ServiceClass {
 			if (options.novids && options.noaudio) {
 				if (videoStream) {
 					await this.refreshToken(true, true);
+					AuthHeaders.headers.Authorization = `Bearer ${this.token.access_token}`;
 					await this.req.getData(
 						`https://cr-play-service.prd.crunchyrollsvc.com/v1/token/${currentVersion ? currentVersion.guid : currentMediaId}/${videoStream.token}`,
 						{
@@ -2088,6 +2195,7 @@ export default class Crunchy implements ServiceClass {
 						}
 					);
 				}
+				this.openStreams = [];
 			}
 
 			if (!dlFailed && vcurStream && acurStream && vcurStream !== undefined && acurStream !== undefined && !(options.novids && options.noaudio)) {
@@ -2172,6 +2280,12 @@ export default class Crunchy implements ServiceClass {
 						const chosenVideoSegments = videos[chosenVideoQuality];
 						const chosenAudioSegments = audios[chosenAudioQuality];
 
+						// variante sem segmentos (falha de CDN no parser) não pode seguir para o download
+						if (chosenVideoSegments?.segments?.length === 0 || chosenAudioSegments?.segments?.length === 0) {
+							console.error('Selected stream has no segments (CDN request failed). Try again, another quality (-q) or another server (-x).');
+							dlFailed = true;
+						}
+
 						console.info(`Available Video Qualities:\n\t${videos.map((a, ind) => `[${ind + 1}] ${a.resolutionText}`).join('\n\t')}`);
 						console.info(`Available Audio Qualities:\n\t${audios.map((a, ind) => `[${ind + 1}] ${a.resolutionText}`).join('\n\t')}`);
 
@@ -2211,6 +2325,7 @@ export default class Crunchy implements ServiceClass {
 						//Handle Getting Decryption Keys if needed
 						if (chosenVideoSegments.pssh_wvd || chosenVideoSegments.pssh_prd || chosenAudioSegments.pssh_wvd || chosenAudioSegments.pssh_prd) {
 							await this.refreshToken(true, true);
+							AuthHeaders.headers.Authorization = `Bearer ${this.token.access_token}`;
 							if (videoStream) {
 								await this.req.getData(
 									`https://cr-play-service.prd.crunchyrollsvc.com/v1/token/${currentVersion ? currentVersion.guid : currentMediaId}/${videoStream.token}/keepAlive?playhead=1`,
@@ -2224,30 +2339,48 @@ export default class Crunchy implements ServiceClass {
 								);
 							}
 
+							// se a licença devolver 401, renova o token e tenta de novo uma vez
+							const onLicenseAuthError = async () => {
+								console.warn('License request got 401, refreshing token and retrying...');
+								await this.refreshToken(false, true);
+								AuthHeaders.headers.Authorization = `Bearer ${this.token.access_token}`;
+								return { Authorization: `Bearer ${this.token.access_token}` };
+							};
+
 							console.info(`Getting decryption keys with ${cdm}`);
 							// New Crunchyroll DRM endpoint for Widevine
 							if (cdm === 'widevine') {
-								encryptionKeysVideo = await getKeysWVD(chosenVideoSegments.pssh_wvd, api.drm_widevine, {
-									Authorization: `Bearer ${this.token.access_token}`,
-									...clientHeaders,
-									Pragma: 'no-cache',
-									'Cache-Control': 'no-cache',
-									'content-type': 'application/octet-stream',
-									'x-cr-content-id': currentVersion ? currentVersion.guid : currentMediaId,
-									'x-cr-video-token': videoStream!.token
-								});
-
-								// Check if the audio pssh is different since Crunchyroll started to have different dec keys for audio tracks
-								if (chosenAudioSegments.pssh_wvd && chosenAudioSegments.pssh_wvd !== chosenVideoSegments.pssh_wvd) {
-									encryptionKeysAudio = await getKeysWVD(chosenAudioSegments.pssh_wvd, api.drm_widevine, {
+								encryptionKeysVideo = await getKeysWVD(
+									chosenVideoSegments.pssh_wvd,
+									api.drm_widevine,
+									{
 										Authorization: `Bearer ${this.token.access_token}`,
 										...clientHeaders,
 										Pragma: 'no-cache',
 										'Cache-Control': 'no-cache',
 										'content-type': 'application/octet-stream',
 										'x-cr-content-id': currentVersion ? currentVersion.guid : currentMediaId,
-										'x-cr-video-token': (audioStream ?? videoStream)!.token
-									});
+										'x-cr-video-token': videoStream!.token
+									},
+									onLicenseAuthError
+								);
+
+								// Check if the audio pssh is different since Crunchyroll started to have different dec keys for audio tracks
+								if (chosenAudioSegments.pssh_wvd && chosenAudioSegments.pssh_wvd !== chosenVideoSegments.pssh_wvd) {
+									encryptionKeysAudio = await getKeysWVD(
+										chosenAudioSegments.pssh_wvd,
+										api.drm_widevine,
+										{
+											Authorization: `Bearer ${this.token.access_token}`,
+											...clientHeaders,
+											Pragma: 'no-cache',
+											'Cache-Control': 'no-cache',
+											'content-type': 'application/octet-stream',
+											'x-cr-content-id': currentVersion ? currentVersion.guid : currentMediaId,
+											'x-cr-video-token': (audioStream ?? videoStream)!.token
+										},
+										onLicenseAuthError
+									);
 								} else {
 									encryptionKeysAudio = encryptionKeysVideo;
 								}
@@ -2255,27 +2388,37 @@ export default class Crunchy implements ServiceClass {
 
 							// New Crunchyroll DRM endpoint for Playready
 							if (cdm === 'playready') {
-								encryptionKeysVideo = await getKeysPRD(chosenVideoSegments.pssh_prd, api.drm_playready, {
-									Authorization: `Bearer ${this.token.access_token}`,
-									...clientHeaders,
-									Pragma: 'no-cache',
-									'Cache-Control': 'no-cache',
-									'content-type': 'application/octet-stream',
-									'x-cr-content-id': currentVersion ? currentVersion.guid : currentMediaId,
-									'x-cr-video-token': videoStream!.token
-								});
-
-								// Check if the audio pssh is different since Crunchyroll started to have different dec keys for audio tracks
-								if (chosenAudioSegments.pssh_prd && chosenAudioSegments.pssh_prd !== chosenVideoSegments.pssh_prd) {
-									encryptionKeysAudio = await getKeysPRD(chosenAudioSegments.pssh_prd, api.drm_playready, {
+								encryptionKeysVideo = await getKeysPRD(
+									chosenVideoSegments.pssh_prd,
+									api.drm_playready,
+									{
 										Authorization: `Bearer ${this.token.access_token}`,
 										...clientHeaders,
 										Pragma: 'no-cache',
 										'Cache-Control': 'no-cache',
 										'content-type': 'application/octet-stream',
 										'x-cr-content-id': currentVersion ? currentVersion.guid : currentMediaId,
-										'x-cr-video-token': (audioStream ?? videoStream)!.token
-									});
+										'x-cr-video-token': videoStream!.token
+									},
+									onLicenseAuthError
+								);
+
+								// Check if the audio pssh is different since Crunchyroll started to have different dec keys for audio tracks
+								if (chosenAudioSegments.pssh_prd && chosenAudioSegments.pssh_prd !== chosenVideoSegments.pssh_prd) {
+									encryptionKeysAudio = await getKeysPRD(
+										chosenAudioSegments.pssh_prd,
+										api.drm_playready,
+										{
+											Authorization: `Bearer ${this.token.access_token}`,
+											...clientHeaders,
+											Pragma: 'no-cache',
+											'Cache-Control': 'no-cache',
+											'content-type': 'application/octet-stream',
+											'x-cr-content-id': currentVersion ? currentVersion.guid : currentMediaId,
+											'x-cr-video-token': (audioStream ?? videoStream)!.token
+										},
+										onLicenseAuthError
+									);
 								} else {
 									encryptionKeysAudio = encryptionKeysVideo;
 								}
@@ -2291,6 +2434,7 @@ export default class Crunchy implements ServiceClass {
 
 						if (videoStream) {
 							await this.refreshToken(true, true);
+							AuthHeaders.headers.Authorization = `Bearer ${this.token.access_token}`;
 							await this.req.getData(
 								`https://cr-play-service.prd.crunchyrollsvc.com/v1/token/${currentVersion ? currentVersion.guid : currentMediaId}/${videoStream.token}`,
 								{
@@ -2309,6 +2453,7 @@ export default class Crunchy implements ServiceClass {
 							);
 						}
 
+						this.openStreams = [];
 						let [audioDownloaded, videoDownloaded] = [false, false];
 
 						// When best selected video quality is already downloaded
@@ -2437,6 +2582,16 @@ export default class Crunchy implements ServiceClass {
 										fs.renameSync(`${tempTsFile}.video.enc.m4s`, `${tsFile}.video.enc.m4s`);
 										return undefined;
 									} else {
+										// valida o resultado: entrada corrompida sai do mp4decrypt sem erro e muxa lixo
+										if (!this.isDecryptedFileValid(`${tempTsFile}.video.m4s`, 'encv')) {
+											console.error(
+												'Decrypted video is invalid (probably a corrupted resumed download). Deleting partial data so the next attempt downloads fresh.'
+											);
+											fs.rmSync(`${tempTsFile}.video.enc.m4s`, { force: true });
+											fs.rmSync(`${tempTsFile}.video.enc.m4s.resume`, { force: true });
+											fs.rmSync(`${tempTsFile}.video.m4s`, { force: true });
+											return undefined;
+										}
 										console.info('Decryption done for video');
 										if (!options.nocleanup) {
 											fs.unlinkSync(`${tempTsFile}.video.enc.m4s`);
@@ -2468,6 +2623,15 @@ export default class Crunchy implements ServiceClass {
 										fs.renameSync(`${tempTsFile}.audio.enc.m4s`, `${tsFile}.audio.enc.m4s`);
 										return undefined;
 									} else {
+										if (!this.isDecryptedFileValid(`${tempTsFile}.audio.m4s`, 'enca')) {
+											console.error(
+												'Decrypted audio is invalid (probably a corrupted resumed download). Deleting partial data so the next attempt downloads fresh.'
+											);
+											fs.rmSync(`${tempTsFile}.audio.enc.m4s`, { force: true });
+											fs.rmSync(`${tempTsFile}.audio.enc.m4s.resume`, { force: true });
+											fs.rmSync(`${tempTsFile}.audio.m4s`, { force: true });
+											return undefined;
+										}
 										if (!options.nocleanup) {
 											fs.unlinkSync(`${tempTsFile}.audio.enc.m4s`);
 										}
@@ -2647,6 +2811,7 @@ export default class Crunchy implements ServiceClass {
 									);
 								}
 
+								this.openStreams = [];
 								const chunkPageBody = await chunkPage.res.text();
 								// Init parser
 								const parser = new Parser();
