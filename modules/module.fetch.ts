@@ -6,7 +6,8 @@ import { Agent, ProxyAgent, fetch, RequestInit } from 'undici';
 
 const http1Agent = new Agent({
 	connections: 16,
-	connect: { ALPNProtocols: ['http/1.1'] },
+	// 30s: atravessa rajadas de perda de pacotes na rota sem quebrar a conexão (padrão do undici é 10s)
+	connect: { ALPNProtocols: ['http/1.1'], timeout: 30000 },
 	allowH2: false
 });
 
@@ -22,12 +23,82 @@ export type Params = {
 
 type CustomParams = {
 	useProxy: boolean;
+	// tentativas extras em erro de rede sem resposta HTTP (padrão 2; 0 desativa)
+	retries?: number;
 };
 
-type GetDataResponse = {
+// Erros em que a requisição com certeza NÃO chegou ao servidor: repetir é seguro para qualquer método
+const NOT_SENT_CODES = new Set([
+	'UND_ERR_CONNECT_TIMEOUT',
+	'UND_ERR_REQ_RETRY',
+	'ENOTFOUND',
+	'EAI_AGAIN',
+	'EAI_FAIL',
+	'EAI_NONAME',
+	'ECONNREFUSED',
+	'EHOSTUNREACH',
+	'EHOSTDOWN',
+	'ENETUNREACH',
+	'ENETDOWN',
+	'EADDRNOTAVAIL'
+]);
+
+// Erros que repetir não resolve (certificado, cancelamento)
+const NO_RETRY_CODES = new Set([
+	'ABORT_ERR',
+	'UND_ERR_ABORTED',
+	'EPROTO',
+	'ERR_TLS_CERT_ALTNAME_INVALID',
+	'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+	'UNABLE_TO_GET_ISSUER_CERT',
+	'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+	'CERT_HAS_EXPIRED',
+	'CERT_NOT_YET_VALID',
+	'DEPTH_ZERO_SELF_SIGNED_CERT',
+	'SELF_SIGNED_CERT_IN_CHAIN'
+]);
+
+type NetworkError = {
+	name: string;
+	message: string;
+	code?: string;
+	cause?: unknown;
+	res?: Response;
+};
+
+// códigos ao longo da cadeia de causas do erro de rede
+function networkCodes(error: unknown): string[] {
+	const codes: string[] = [];
+	let e = error as NetworkError | undefined;
+	for (let i = 0; e && i < 5; i++) {
+		if (typeof e.code === 'string' && !codes.includes(e.code)) codes.push(e.code);
+		e = e.cause as NetworkError | undefined;
+	}
+	return codes;
+}
+
+// descreve a causa real do erro de rede (ex.: "UND_ERR_CONNECT_TIMEOUT: Connect Timeout Error (...)")
+function describeNetworkError(error: unknown): string {
+	const partes: string[] = [];
+	let e = error as NetworkError | undefined;
+	for (let i = 0; e && i < 5; i++) {
+		const codigo = typeof e.code === 'string' ? e.code : undefined;
+		if (e.message && e.message !== 'fetch failed') {
+			partes.push(codigo && codigo !== e.message ? `${codigo}: ${e.message}` : e.message);
+		} else if (codigo) {
+			partes.push(codigo);
+		}
+		e = e.cause as NetworkError | undefined;
+	}
+	return partes.join(' <- ') || 'unknown network error';
+}
+
+export type GetDataResponse = {
 	ok: boolean;
 	res?: Response;
 	headers?: Record<string, string>;
+	// corpo da resposta em respostas com erro HTTP (já consumido pelo log), para inspeção do chamador
+	bodyText?: string;
 	error?: {
 		name: string;
 	} & TypeError & {
@@ -75,7 +146,7 @@ export class Req {
 			dispatcher = new ProxyAgent({
 				uri: this.argv.proxy,
 				connections: 16,
-				connect: { ALPNProtocols: ['http/1.1'] },
+				connect: { ALPNProtocols: ['http/1.1'], timeout: 30000 },
 				allowH2: false
 			});
 		} else if ((params.useProxy || this.argv.proxyAll) && this.argv.proxy && !validProxy) {
@@ -90,9 +161,11 @@ export class Req {
 
 		try {
 			const res = await fetch(durl, { ...options, dispatcher });
+			let bodyText: string | undefined;
 			if (!res.ok) {
 				console.error(`${res.status}: ${res.statusText}`);
 				const body = await res.text();
+				bodyText = body;
 				const docTitle = body.match(/<title>(.*)<\/title>/);
 				if (body && docTitle) {
 					// if (docTitle[1] === 'Just a moment...' && durl.includes('crunchyroll') && hasDisplay()) {
@@ -134,17 +207,25 @@ export class Req {
 			return {
 				ok: res.ok,
 				res: res as any,
-				headers: params.headers as Record<string, string>
+				headers: params.headers as Record<string, string>,
+				bodyText
 			};
 		} catch (_error) {
-			const error = _error as {
-				name: string;
-			} & TypeError & {
-					res: Response;
-				};
+			const error = _error as NetworkError & TypeError;
+			// sem resposta HTTP = erro de rede: repete quando é seguro (timeout de conexão é intermitente)
+			const retries = params.retries ?? 2;
+			if (!error.res && retries > 0 && this.canRetry(error, params.method ?? 'GET')) {
+				console.warn(`[Fetch] Network error (${describeNetworkError(error)}), retrying (${retries} left)...`);
+				await new Promise((resolve) => setTimeout(resolve, 1000 * Math.max(1, 3 - retries)));
+				return this.getData(durl, { ...params, retries: retries - 1 });
+			}
 			if (error.res && error.res.status && error.res.statusText) {
 				console.error(`${error.name} ${error.res.status}: ${error.res.statusText}`);
 			} else {
+				if (!error.res) {
+					// "TypeError: fetch failed" sozinho não diz nada: guarda a causa real no erro
+					error.message = `${error.message} (${describeNetworkError(error)})`;
+				}
 				console.error(`${error.name}: ${error.res?.statusText || error.message}`);
 			}
 			if (error.res) {
@@ -159,6 +240,17 @@ export class Req {
 				error
 			};
 		}
+	}
+
+	// se dá para repetir a requisição depois de um erro de rede
+	private canRetry(error: NetworkError, method: string): boolean {
+		const codes = networkCodes(error);
+		if (codes.some((c) => NO_RETRY_CODES.has(c))) return false;
+		// requisição que não chegou ao servidor se repete em qualquer método;
+		// nos demais casos só métodos idempotentes (repetir um POST pode duplicar o efeito no servidor)
+		if (codes.some((c) => NOT_SENT_CODES.has(c))) return true;
+		// case-insensitive: o código usa 'head' minúsculo em alguns pontos
+		return ['GET', 'HEAD', 'DELETE', 'PUT'].includes(method.toUpperCase());
 	}
 
 	private isValidProxyUrl(proxyUrl: string): boolean {

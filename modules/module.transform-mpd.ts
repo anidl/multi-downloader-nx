@@ -87,7 +87,7 @@ export async function parse(manifest: string, language?: LanguageItem, url?: str
 				const itemReq = await req.getData(playlist.sidx.uri, options);
 				if (!itemReq.res || !itemReq.ok)
 					console.warn(
-						`${itemReq.error?.res?.status}: ${itemReq.error?.res?.statusText}, Unable to fetch byteLength for audio stream ${Math.round(playlist.attributes.BANDWIDTH / 1024)}KiB/s`
+						`${itemReq.error?.res?.status ?? itemReq.error?.message ?? 'no response'}, Unable to fetch byteLength for audio stream ${Math.round(playlist.attributes.BANDWIDTH / 1024)}KiB/s`
 					);
 				const byteLength = parseInt(itemReq.res?.headers?.get('content-length') as string);
 				let currentByte = playlist.sidx.map.byterange.length;
@@ -152,7 +152,12 @@ export async function parse(manifest: string, language?: LanguageItem, url?: str
 				pItem.pssh_prd = playreadyPssh;
 			}
 
-			ret[host].audio.push(pItem);
+			// variante sem segmentos (probe de tamanho falhou) quebraria o mux: descarta com aviso
+			if (pItem.segments.length > 0) {
+				ret[host].audio.push(pItem);
+			} else {
+				console.warn(`Skipping audio stream ${Math.round(playlist.attributes.BANDWIDTH / 1024)}KiB/s: no segments available`);
+			}
 		}
 	}
 
@@ -168,7 +173,7 @@ export async function parse(manifest: string, language?: LanguageItem, url?: str
 			const itemReq = await req.getData(playlist.sidx.uri, options);
 			if (!itemReq.res || !itemReq.ok)
 				console.warn(
-					`${itemReq.error?.res?.status}: ${itemReq.error?.res?.statusText}, Unable to fetch byteLength for video stream ${playlist.attributes.RESOLUTION?.height}x${playlist.attributes.RESOLUTION?.width}@${Math.round(playlist.attributes.BANDWIDTH / 1024)}KiB/s`
+					`${itemReq.error?.res?.status ?? itemReq.error?.message ?? 'no response'}, Unable to fetch byteLength for video stream ${playlist.attributes.RESOLUTION?.height}x${playlist.attributes.RESOLUTION?.width}@${Math.round(playlist.attributes.BANDWIDTH / 1024)}KiB/s`
 				);
 			const byteLength = parseInt(itemReq.res?.headers?.get('content-length') as string);
 			let currentByte = playlist.sidx.map.byterange.length;
@@ -224,7 +229,14 @@ export async function parse(manifest: string, language?: LanguageItem, url?: str
 			pItem.pssh_prd = playreadyPssh;
 		}
 
-		ret[host].video.push(pItem);
+		// variante sem segmentos (probe de tamanho falhou) quebraria o download: descarta com aviso
+		if (pItem.segments.length > 0) {
+			ret[host].video.push(pItem);
+		} else {
+			console.warn(
+				`Skipping video stream ${playlist.attributes.RESOLUTION?.height}x${playlist.attributes.RESOLUTION?.width}@${Math.round(playlist.attributes.BANDWIDTH / 1024)}KiB/s: no segments available`
+			);
+		}
 	}
 
 	return ret;

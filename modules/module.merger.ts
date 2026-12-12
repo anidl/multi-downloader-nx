@@ -196,9 +196,7 @@ class Merger {
 			this.options.output.split('.').pop()?.toLowerCase() === 'mp4' ? '-c:s mov_text' : '-c:s ass',
 			...this.options.subtitles.map(
 				(sub, subindex) =>
-					`-metadata:s:s:${subindex} title="${
-						(sub.language.language || sub.language.name) + `${sub.closedCaption === true ? ` ${this.options.ccTag}` : ''}` + `${sub.signs === true ? ' Signs' : ''}`
-					}" -metadata:s:s:${subindex} language=${sub.language.code}`
+					`-metadata:s:s:${subindex} title="${`${sub.signs === true ? '[Forced] ' : ''}${sub.language.language || sub.language.name}${sub.closedCaption === true ? ` ${this.options.ccTag}` : ''}`}" -metadata:s:s:${subindex} language=${sub.language.code}`
 			)
 		);
 		args.push(...this.options.options.ffmpeg);
@@ -287,9 +285,11 @@ class Merger {
 				}
 				args.push(
 					'--track-name',
-					`0:"${(subObj.language.language || subObj.language.name) + `${subObj.closedCaption === true ? ` ${this.options.ccTag}` : ''}` + `${subObj.signs === true ? ' Signs' : ''}`}"`
+					`0:"${`${subObj.signs === true ? '[Forced] ' : ''}${subObj.language.language || subObj.language.name}${subObj.closedCaption === true ? ` ${this.options.ccTag}` : ''}`}"`
 				);
 				args.push('--language', `0:"${subObj.language.code}"`);
+				// faixa signs é a "forçada" da dublagem correspondente: marca como forced para o player selecionar junto
+				args.push(`--forced-track 0:${subObj.signs === true ? 'yes' : 'no'}`);
 				//TODO: look into making Closed Caption default if it's the only sub of the default language downloaded
 				if (this.options.defaults.sub.code === subObj.language.code && !subObj.closedCaption) {
 					args.push('--default-track 0');

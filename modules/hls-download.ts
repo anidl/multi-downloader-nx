@@ -175,7 +175,9 @@ class hlsDownload {
 			}
 			try {
 				const initDl = await this.downloadPart(initSeg, 0, 0);
-				await fs.writeFile(fn, initDl.dec, { flag: 'a' });
+				// offset 0 = nenhum segmento concluído: recomeça o arquivo do zero.
+				// Anexar aqui duplicaria o init num .enc retomado e corromperia a descriptografia.
+				await fs.writeFile(fn, initDl.dec, { flag: 'w' });
 				await fs.writeFile(
 					`${fn}.resume`,
 					JSON.stringify({
@@ -346,7 +348,7 @@ class hlsDownload {
 				segOffset,
 				false
 			);
-			if (!part) throw Error();
+			if (!part) throw new Error('No data received');
 			// if (this.data.checkPartLength) {
 			//   this.data.checkPartLength = false;
 			//   console.warn(`Part ${segIndex + segOffset + 1}: can't check parts size!`);
@@ -432,7 +434,8 @@ const extFn = {
 		if (!partReq.res || !partReq.ok) {
 			const partType = isKey ? 'Key' : 'Part';
 			const partIndx = partIndex + 1 + segOffset;
-			console.warn(`%s %s: ${partReq.error?.res?.statusText}`, partType, partIndx);
+			// erro de rede não tem statusText: usa a mensagem com a causa real vinda do getData
+			console.warn(`%s %s: ${partReq.error?.res?.statusText ?? partReq.error?.message ?? 'no response'}`, partType, partIndx);
 			return;
 		}
 

@@ -117,7 +117,12 @@ try {
 	canDecrypt = false;
 }
 
-export async function getKeysWVD(pssh: string | undefined, licenseServer: string, authData: Record<string, string>): Promise<KeyContainer[]> {
+export async function getKeysWVD(
+	pssh: string | undefined,
+	licenseServer: string,
+	authData: Record<string, string>,
+	onAuthError?: () => Promise<Record<string, string> | undefined>
+): Promise<KeyContainer[]> {
 	if (!pssh || !canDecrypt || !widevine) return [];
 	// pssh found in the mpd manifest
 	const psshBuffer = Buffer.from(pssh, 'base64');
@@ -126,11 +131,24 @@ export async function getKeysWVD(pssh: string | undefined, licenseServer: string
 	const session = widevine.createSession(psshBuffer, LicenseType.STREAMING);
 
 	// Request License
-	const licReq = await req.getData(licenseServer, {
+	const challenge = session.generateChallenge();
+	let licReq = await req.getData(licenseServer, {
 		method: 'POST',
-		body: session.generateChallenge(),
+		body: challenge,
 		headers: authData
 	});
+
+	// Token pode ter expirado entre a verificação e a requisição: renova e tenta uma vez
+	if (!licReq.ok && licReq.res?.status === 401 && onAuthError) {
+		const newAuth = await onAuthError();
+		if (newAuth) {
+			licReq = await req.getData(licenseServer, {
+				method: 'POST',
+				body: challenge,
+				headers: { ...authData, ...newAuth }
+			});
+		}
+	}
 
 	if (!licReq.ok || !licReq.res) {
 		console.error('License fetch Failed!');
@@ -147,18 +165,35 @@ export async function getKeysWVD(pssh: string | undefined, licenseServer: string
 	}
 }
 
-export async function getKeysPRD(pssh: string | undefined, licenseServer: string, authData: Record<string, string>): Promise<KeyContainer[]> {
+export async function getKeysPRD(
+	pssh: string | undefined,
+	licenseServer: string,
+	authData: Record<string, string>,
+	onAuthError?: () => Promise<Record<string, string> | undefined>
+): Promise<KeyContainer[]> {
 	if (!pssh || !canDecrypt || !playready) return [];
 
 	// Generate Playready challenge
 	const session = playready.generateChallenge(pssh);
 
 	// Fetch license
-	const licReq = await req.getData(licenseServer, {
+	let licReq = await req.getData(licenseServer, {
 		method: 'POST',
 		body: session,
 		headers: authData
 	});
+
+	// Token pode ter expirado entre a verificação e a requisição: renova e tenta uma vez
+	if (!licReq.ok && licReq.res?.status === 401 && onAuthError) {
+		const newAuth = await onAuthError();
+		if (newAuth) {
+			licReq = await req.getData(licenseServer, {
+				method: 'POST',
+				body: session,
+				headers: { ...authData, ...newAuth }
+			});
+		}
+	}
 
 	if (!licReq.ok || !licReq.res) {
 		console.error('License fetch Failed!');
